@@ -1,9 +1,9 @@
 # CraneConvert
 
 A fast Windows clipper and converter, laid out like DaVinci Resolve's Edit page.
-Paste YouTube (or other yt-dlp-supported) links or drop in local video and
-audio files, cut them on a timeline, and render MP4 or MP3. It can also simply
-convert a file: any video to MP4, any audio to MP3.
+Paste **YouTube, X (Twitter), TikTok or Instagram** links, or drop in local
+video and audio files. Cut them on a timeline and render MP4 or MP3. It can
+also simply convert a file: any video to MP4, any audio to MP3.
 
 ![CraneConvert](docs/screenshot.png)
 
@@ -14,6 +14,10 @@ convert a file: any video to MP4, any audio to MP3.
 - **Several links at once**: paste a block of links. They load in parallel and
   stack onto the timeline in order. Drag clips onto V2/A2 and above; the top
   track wins.
+- **X, TikTok and Instagram**: paste post links (or just copy them). They're
+  downloaded up front, with a progress bar on the Media Pool tile. Posts with
+  several videos, such as X posts and Instagram carousels, add every video.
+  Other sites supported by yt-dlp work when pasted too.
 - **Local files too**: drag files in from Explorer, press **Ctrl+I**, paste
   them, or use *Open with → CraneConvert*. They work like links: preview,
   timeline, trims, fades and renders.
@@ -105,6 +109,9 @@ a real preview frame, renders an MP4 and writes `selftest.json`.
   seconds, as long as a pre-roll ad. The Media Pool shows a countdown, and
   renders wait for it automatically.
 - If links stop loading, use ⋯ → **Update yt-dlp now**.
+- Some Instagram and X posts are only visible when logged in. Turn on
+  ⋯ → **Sign-in cookies** and pick the browser you're logged in with; Firefox
+  works best on Windows. Some TikToks are region-locked.
 - Only download content you have the right to download.
 
 ## License

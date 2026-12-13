@@ -482,7 +482,7 @@ class Job(QObject):
         selector = ",".join(f"{fid}/{fb}" for fid, fb in fids)
         prog, pre = config.ytdlp_command()
         args = [*pre, "--no-playlist", "--no-warnings", "--newline", "--color", "never",
-                "-N", "4", "--no-mtime", *config.js_runtime_cli(), "-f", selector,
+                "-N", "4", "--no-mtime", *config.js_runtime_cli(), *media.cookies_cli(), "-f", selector,
                 "-o", str(out_dir / "%(format_id)s.%(ext)s"), "--progress-template", tpl, page]
         self._spawn(prog, args, self._on_dl_out)
         self._set(f"Downloading source {k + 1}/{self._dl_total}…", 0.0)

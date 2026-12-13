@@ -25,6 +25,41 @@ _TAGS = {"h264": "avc1", "hevc": "hvc1", "av1": "av01", "vp9": "vp09", "vp8": "v
          "aac": "mp4a", "mp3": "mp3", "opus": "opus", "vorbis": "vorbis", "flac": "flac"}
 
 
+SITES = {   # links we recognise (auto-add from the clipboard); any other yt-dlp site works when pasted
+    "youtube": re.compile(r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/", re.I),
+    "x": re.compile(r"https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/[^/\s]+/status/\d+", re.I),
+    "tiktok": re.compile(r"https?://(?:(?:www|m)\.)?tiktok\.com/(?:@[^/\s]+/(?:video|photo)/\d+|t/\w+)"
+                         r"|https?://(?:vm|vt)\.tiktok\.com/\w+", re.I),
+    "instagram": re.compile(r"https?://(?:www\.)?instagram\.com/(?:[^/\s]+/)?(?:p|reels?|tv)/[\w-]+", re.I),
+}
+COOKIES_BROWSER: str | None = None   # set by the app: sign-in cookies for private / age-restricted posts
+
+
+def site_of(url: str | None) -> str | None:
+    for name, rx in SITES.items():
+        if rx.match((url or "").strip()):
+            return name
+    return None
+
+
+def download_first(url: str) -> bool:
+    """Non-YouTube links are downloaded up front: their CDNs want session cookies/headers that
+    the preview player and direct ranged reads can't send, and the clips are short anyway."""
+    return is_url(url) and site_of(url) != "youtube"
+
+
+def _ydl_opts() -> dict:
+    o = {"quiet": True, "no_warnings": True, "socket_timeout": 20, "logger": _YdlLogger(),
+         "js_runtimes": config.js_runtimes()}
+    if COOKIES_BROWSER:
+        o["cookiesfrombrowser"] = (COOKIES_BROWSER,)
+    return o
+
+
+def cookies_cli() -> list[str]:
+    return ["--cookies-from-browser", COOKIES_BROWSER] if COOKIES_BROWSER else []
+
+
 # ---------------------------------------------------------------- text helpers
 def youtube_id(text: str | None) -> str | None:
     m = YT_ID_RE.search(text or "")
@@ -154,16 +189,7 @@ def extract_info(url: str) -> dict:
     """Blocking. Run on a worker thread."""
     import yt_dlp
 
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "playlist_items": "1",
-        "skip_download": True,
-        "socket_timeout": 20,
-        "logger": _YdlLogger(),
-        "js_runtimes": config.js_runtimes(),
-    }
+    opts = _ydl_opts() | {"noplaylist": True, "playlist_items": "1", "skip_download": True}
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
     if info.get("_type") in ("playlist", "multi_video"):
@@ -242,6 +268,47 @@ def probe_file(ffmpeg: str, path: str) -> dict:
             "webpage_url": str(p), "_local": True, "_cover": cover, "_fetched": time.time()}
 
 
+class Cancelled(Exception):
+    pass
+
+
+def download_web(url: str, dest: Path, ffmpeg: str, progress=None, cancel=None, max_items: int = 20) -> list:
+    """Blocking. Extract and download an X / TikTok / Instagram (or other) link in ONE yt-dlp pass,
+    so the site's cookies and headers are reused. Returns [(entry_info, file_path, probe_info)]
+    for every video in the post (an X post or Instagram carousel can hold several)."""
+    import yt_dlp
+
+    dest.mkdir(parents=True, exist_ok=True)
+
+    def hook(d):
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        if progress is not None and d.get("status") == "downloading":
+            tot = d.get("total_bytes") or d.get("total_bytes_estimate")
+            fi, fc = d.get("fragment_index"), d.get("fragment_count")
+            pct = (d.get("downloaded_bytes") or 0) / tot * 100 if tot else (fi / fc * 100 if fi and fc else -1)
+            progress(min(99.0, pct), (d.get("info_dict") or {}).get("title") or "")
+
+    opts = _ydl_opts() | {
+        "outtmpl": str(dest / "%(id)s.%(ext)s"), "format": "bv*+ba/b", "merge_output_format": "mkv",
+        "ffmpeg_location": ffmpeg, "progress_hooks": [hook], "playlist_items": f"1:{max_items}",
+        "concurrent_fragment_downloads": 4, "overwrites": True,
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+    entries = [e for e in (info.get("entries") or []) if e] if info.get("_type") in ("playlist", "multi_video") \
+        else [info]
+    out = []
+    for e in entries:
+        reqs = e.get("requested_downloads") or []
+        path = (reqs[0].get("filepath") if reqs else None) or e.get("filepath") or e.get("_filename")
+        if path and Path(path).is_file():
+            out.append((e, path, probe_file(ffmpeg, path)))
+    if not out:
+        raise RuntimeError("No video found in this post.")
+    return out
+
+
 def clean_error(err) -> str:
     s = re.sub(r"\x1b\[[0-9;]*m", "", str(err))
     s = s.replace("ERROR: ", "")
@@ -305,6 +372,10 @@ def pick_audio(info: dict, prefer_aac: bool = False) -> dict | None:
 
 def has_video(info: dict) -> bool:
     return any(f.get("vcodec") != "none" for f in _formats(info))
+
+
+def has_audio(info: dict) -> bool:
+    return any(f.get("acodec") != "none" for f in _formats(info))
 
 
 def pick_video(info: dict, max_h: int | None, mode: str) -> tuple[dict | None, bool]:

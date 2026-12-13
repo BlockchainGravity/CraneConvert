@@ -145,8 +145,20 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         self.act_autoappend = m.addAction("Append new links to the timeline")
         self.act_autoappend.setCheckable(True)
-        self.act_autoadd = m.addAction("Auto-add copied YouTube links")
+        self.act_autoadd = m.addAction("Auto-add copied YouTube / X / TikTok / Instagram links")
         self.act_autoadd.setCheckable(True)
+        cm = m.addMenu("Sign-in cookies for private / age-restricted posts")
+        self.cookie_group = []
+        for label, value in (("Off", ""), ("Firefox", "firefox"), ("Chrome", "chrome"), ("Edge", "edge"),
+                             ("Brave", "brave"), ("Opera", "opera"), ("Vivaldi", "vivaldi")):
+            act = cm.addAction(label)
+            act.setCheckable(True)
+            act.setData(value)
+            act.triggered.connect(lambda _c=False, v=value: self.set_cookies_browser(v))
+            self.cookie_group.append(act)
+        cm.addSeparator()
+        note = cm.addAction("Uses your browser's logins (Firefox works best on Windows)")
+        note.setEnabled(False)
         self.act_autoupdate = m.addAction("Keep yt-dlp updated automatically")
         self.act_autoupdate.setCheckable(True)
         m.addSeparator()
@@ -168,6 +180,7 @@ class MainWindow(QMainWindow):
         self.pool.list.customContextMenuRequested.connect(self._pool_menu)
         self.mm.itemReady.connect(self._on_item_ready)
         self.mm.itemFailed.connect(self._on_item_failed)
+        self.mm.entriesAdded.connect(self._on_entries_added)
         self.mm.itemChanged.connect(lambda _mid: self.view.update())
         self.mm.previewChanged.connect(self.pb.source_changed)
         self.source.activated.connect(lambda: self.set_active("source"))
@@ -259,6 +272,7 @@ class MainWindow(QMainWindow):
         self.act_autoappend.setChecked(s.value("autoappend", True, type=bool))
         self.act_autoadd.setChecked(s.value("autoadd", True, type=bool))
         self.act_autoupdate.setChecked(s.value("autoupdate", True, type=bool))
+        self.set_cookies_browser(str(s.value("cookies_browser", "") or ""), quiet=True)
         self.toolbar.vol.setValue(int(s.value("volume", 80)))
         self.set_volume(self.toolbar.vol.value(), False)
         self.set_snapping(s.value("snapping", True, type=bool))
@@ -288,6 +302,22 @@ class MainWindow(QMainWindow):
             msg += f"  ({dups} already in the Media Pool)"
         if msg:
             self.statusBar().showMessage(msg.strip(), 5000)
+
+    def set_cookies_browser(self, browser: str, quiet: bool = False) -> None:
+        """yt-dlp reads this browser's logins (Instagram / X posts that need an account)."""
+        media.COOKIES_BROWSER = browser or None
+        self.settings.setValue("cookies_browser", browser)
+        for act in self.cookie_group:
+            act.setChecked(act.data() == browser)
+        if not quiet:
+            self.statusBar().showMessage(f"Sign-in cookies: {browser.capitalize() if browser else 'off'}", 5000)
+
+    def _on_entries_added(self, parent: int, ids: list) -> None:
+        """A post held several videos: queue them right after the first so they stack in order."""
+        if parent in self._append_queue:
+            i = self._append_queue.index(parent) + 1
+            self._append_queue[i:i] = ids
+        self.statusBar().showMessage(f"This post has {len(ids) + 1} videos — adding them all.", 5000)
 
     def _paste_links_from_clipboard(self) -> None:
         urls = media.find_urls(QGuiApplication.clipboard().text())
@@ -362,6 +392,9 @@ class MainWindow(QMainWindow):
         kind = kind or ("mp4" if has_v else "mp3")
         if kind == "mp4" and not has_v:
             kind = "mp3"                                  # audio-only source: MP3 is the only sensible output
+        if kind == "mp3" and not media.has_audio(info):
+            self.statusBar().showMessage(f"'{item.title[:60]}' has no sound — nothing to put in an MP3.", 8000)
+            return
         folder = Path(self.render.folder)
         try:
             folder.mkdir(parents=True, exist_ok=True)
@@ -374,7 +407,8 @@ class MainWindow(QMainWindow):
         if item.local and (first.exists() or str(first) in taken):
             stem = f"{stem} ({Path(item.url).suffix.lstrip('.').lower()})"   # e.g. song.wav + song.flac
         out = media.unique_path(folder, stem, kind, taken)
-        height = None if item.local else int(self.settings.value("render/height", 1080))
+        # files (imported or downloaded X/TikTok/Instagram videos) keep their own resolution
+        height = None if media.is_local(info) else int(self.settings.value("render/height", 1080))
         self.jobs.add(SourceSpec(page=item.url, info=info, kind=kind, start_s=0.0, end_s=item.duration,
                                  trimmed=False, out_path=out, title=item.title,
                                  artist=info.get("uploader") or "", mp3_kbps=int(self.settings.value("render/kbps", 320)),
@@ -469,8 +503,10 @@ class MainWindow(QMainWindow):
         c4 = m.addAction(f"Convert to MP4{f' ({len(vids)})' if len(vids) > 1 else ''}",
                          lambda: self.convert_items(vids, "mp4"))
         c4.setEnabled(bool(vids))
-        c3 = m.addAction(f"Convert to MP3{f' ({n})' if n > 1 else ''}", lambda: self.convert_items(targets, "mp3"))
-        c3.setEnabled(bool(targets))
+        auds = [i for i in targets if media.has_audio(self.mm.get(i).info)]
+        c3 = m.addAction(f"Convert to MP3{f' ({len(auds)})' if len(auds) > 1 else ''}"
+                         + ("" if auds or not targets else "  (no sound)"), lambda: self.convert_items(auds, "mp3"))
+        c3.setEnabled(bool(auds))
         m.addSeparator()
         if item is not None and item.local:
             m.addAction("Show file in Explorer", lambda: subprocess.Popen(["explorer", "/select,", item.url]))
@@ -934,7 +970,7 @@ class MainWindow(QMainWindow):
         kbps = int(v["quality"] or 320) if kind == "mp3" else int(self.settings.value("render/kbps", 320))
         base = media.sanitize_filename(v["name"] or "Timeline 1")
         taken = set(self.jobs.active_targets())
-        made = 0
+        made = skipped = 0
         if v["mode"] == "single":
             segs = self.tl.segments(a, b)
             segments, pages, first_mid = [], {}, None
@@ -981,6 +1017,9 @@ class MainWindow(QMainWindow):
                 src1 = src0 + (s1 - s0)
                 whole = src0 == 0 and src1 >= item.frames(fps) - 1
                 ck = "mp3" if kind == "mp4" and not media.has_video(item.info) else kind   # audio files → MP3
+                if ck == "mp3" and not media.has_audio(item.info):
+                    skipped += 1                                                       # silent video
+                    continue
                 out = media.unique_path(folder, f"{base} {i:02d}" if len(clips) > 1 else base, ck, taken)
                 taken.add(str(out))
                 spec = SourceSpec(page=item.url, info=item.info, kind=ck, start_s=src0 / fps,
@@ -994,7 +1033,8 @@ class MainWindow(QMainWindow):
                 self.jobs.add(spec)
                 made += 1
         self._dirty = False
-        self.statusBar().showMessage(f"Rendering {made} file{'s' if made != 1 else ''} → {folder}", 5000)
+        note = f"  ({skipped} silent clip{'s' if skipped != 1 else ''} skipped — no sound for an MP3)" if skipped else ""
+        self.statusBar().showMessage(f"Rendering {made} file{'s' if made != 1 else ''} → {folder}{note}", 8000)
 
     def _on_jobs_progress(self, n: int, pct: float) -> None:
         if self._taskbar is None:
@@ -1033,7 +1073,7 @@ class MainWindow(QMainWindow):
         if not text or len(text) > 20000 or text == self._last_clip or text == self._clipboard_text:
             return
         self._last_clip = text
-        urls = [u for u in media.find_urls(text) if media.youtube_id(u)]
+        urls = [u for u in media.find_urls(text) if media.site_of(u)]   # YouTube, X, TikTok, Instagram
         if urls:
             self.add_links(urls)
 

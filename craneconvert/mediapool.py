@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,6 +48,7 @@ class MediaItem:
     mark_out: int | None = None
     retried: bool = False
     local: bool = False             # a file on disk rather than a link
+    path: str | None = None         # downloaded copy of a web link (X, TikTok, Instagram, ...)
     real_thumb: bool = False        # thumb is a frame/cover, not the audio placeholder
     extra: dict = field(default_factory=dict)
 
@@ -77,6 +79,8 @@ class MediaManager(QObject):
     itemFailed = Signal(int)
     itemRemoved = Signal(int)
     previewChanged = Signal(int)
+    entriesAdded = Signal(int, list)        # parent id, ids of the post's other videos
+    _progress = Signal(int, float, str)     # from download threads
     MAX_LOADING = 3
 
     def __init__(self, ffmpeg: str, parent=None):
@@ -91,6 +95,9 @@ class MediaManager(QObject):
         self._waves: dict[int, WaveformLoader] = {}
         self._procs: dict[int, QProcess] = {}
         self._files: list = []
+        self._dirs: list = []
+        self._cancel: dict[int, threading.Event] = {}
+        self._progress.connect(self._on_progress)
 
     def get(self, mid: int | None) -> MediaItem | None:
         return self.items.get(mid) if mid is not None else None
@@ -155,8 +162,74 @@ class MediaManager(QObject):
                 continue
             self._loading += 1
             url, ffmpeg = item.url, self.ffmpeg
-            fn = (lambda u=url: media.probe_file(ffmpeg, u)) if item.local else (lambda u=url: media.extract_info(u))
-            run_in_thread(fn, lambda info, err, mid=mid: self._on_info(mid, info, err))
+            if item.local:
+                run_in_thread(lambda u=url: media.probe_file(ffmpeg, u),
+                              lambda info, err, mid=mid: self._on_info(mid, info, err))
+            elif media.download_first(url):
+                cancel = self._cancel[mid] = threading.Event()
+                dest = config.CACHE_DIR / "web" / f"{os.getpid()}-{mid}"
+                self._dirs.append(dest)
+                item.note = "Downloading…"
+                self.itemChanged.emit(mid)
+                run_in_thread(lambda u=url, d=dest, c=cancel, m=mid: media.download_web(
+                                  u, d, ffmpeg, progress=lambda pct, title: self._progress.emit(m, pct, title),
+                                  cancel=c),
+                              lambda res, err, mid=mid: self._on_download(mid, res, err))
+            else:
+                run_in_thread(lambda u=url: media.extract_info(u),
+                              lambda info, err, mid=mid: self._on_info(mid, info, err))
+
+    def _on_progress(self, mid: int, pct: float, title: str) -> None:
+        item = self.items.get(mid)
+        if item is None or item.status != "loading":
+            return
+        if title and item.title == item.url:
+            item.title = title
+        item.note = f"Downloading {pct:.0f}%" if pct >= 0 else "Downloading…"
+        self.itemChanged.emit(mid)
+
+    def _on_download(self, mid: int, result, err) -> None:
+        self._loading -= 1
+        self._cancel.pop(mid, None)
+        self._pump()
+        item = self.items.get(mid)
+        if item is None or isinstance(err, media.Cancelled):
+            return
+        if err is not None or not result:
+            item.status, item.note = "error", ""
+            item.error = media.clean_error(err)
+            if re.search(r"login|log in|cookies|sign in|private|age", item.error, re.I) and not media.COOKIES_BROWSER:
+                item.error = re.sub(r"\s*Use --cookies.*$", "", item.error) + \
+                    " — this post needs an account: turn on ⋯ → Sign-in cookies and add it again."
+            log.warning("download failed %s: %s", item.url, item.error)
+            self.itemChanged.emit(mid)
+            self.itemFailed.emit(mid)
+            return
+        targets = [item]
+        for n, (entry, _path, _pinfo) in enumerate(result[1:], 2):    # carousel / multi-video post
+            nid = self._next
+            self._next += 1
+            url = entry.get("webpage_url") or item.url
+            extra = MediaItem(nid, url if url != item.url else f"{item.url}#{n}", title=entry.get("title") or item.title)
+            self.items[nid] = extra
+            self.order.insert(self.order.index(mid) + n - 1, nid)
+            targets.append(extra)
+            self.itemAdded.emit(nid)
+        if len(targets) > 1:
+            self.entriesAdded.emit(mid, [t.id for t in targets[1:]])
+        for target, (entry, path, pinfo) in zip(targets, result):
+            self._apply_download(target, entry, path, pinfo)
+
+    def _apply_download(self, item: MediaItem, entry: dict, path: str, info: dict) -> None:
+        """A downloaded web video is handled like a local file, keeping the post's metadata."""
+        info.update({"title": entry.get("title") or info["title"],
+                     "uploader": entry.get("uploader") or entry.get("channel") or entry.get("uploader_id") or "",
+                     "upload_date": entry.get("upload_date"), "webpage_url": entry.get("webpage_url") or item.url})
+        item.info, item.path, item.note = info, path, ""
+        item.title = (info["title"] or item.title)[:200]
+        item.duration = float(info.get("duration") or entry.get("duration") or 0)
+        self._files.append(Path(path))
+        self._on_local_info(item)
 
     def _on_info(self, mid: int, info, err) -> None:
         self._loading -= 1
@@ -225,19 +298,20 @@ class MediaManager(QObject):
     def _on_local_info(self, item: MediaItem) -> None:
         mid, info = item.id, item.info
         f = info["formats"][0]
+        src = f["url"]                      # the file on disk (an import, or a downloaded web video)
         item.fps = float(f.get("fps") or 30) or 30.0
         has_video = f.get("vcodec") != "none"
         item.preview_kind = "file" if has_video else "audio"
-        item.preview_url = QUrl.fromLocalFile(item.url)
+        item.preview_url = QUrl.fromLocalFile(src)
         if f.get("acodec") != "none":
             loader = WaveformLoader(self.ffmpeg, self)
             loader.ready.connect(self._on_wave)
             self._waves[mid] = loader
-            loader.start(mid, ["-i", item.url], item.duration)
+            loader.start(mid, ["-i", src], item.duration)
         if has_video or info.get("_cover"):
             # a frame 10% in for videos; the attached picture for audio with cover art (seeking would skip it)
             seek = ["-ss", f"{min(max(item.duration * 0.1, 0.0), 10.0):.2f}"] if has_video else []
-            cmd = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", *seek, "-i", item.url,
+            cmd = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", *seek, "-i", src,
                    "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=480:-2", "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
             run_in_thread(lambda: subprocess.run(cmd, capture_output=True, timeout=30,
                                                  creationflags=config.NO_WINDOW).stdout,
@@ -277,7 +351,8 @@ class MediaManager(QObject):
         has_video = item.info["formats"][0].get("vcodec") != "none"
         out = config.CACHE_DIR / f"preview-{os.getpid()}-{mid}.{'mkv' if has_video else 'm4a'}"
         self._files.append(out)
-        args = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-progress", "pipe:1", "-nostats", "-i", item.url]
+        args = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-progress", "pipe:1", "-nostats",
+                "-i", item.info["formats"][0]["url"]]
         if has_video:
             args += ["-map", "0:v:0", "-map", "0:a:0?", "-vf", "scale=-2:'min(480,ih)'", "-c:v", "libx264",
                      "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p"]
@@ -312,7 +387,7 @@ class MediaManager(QObject):
         if item is None or item.info is None or item.preview_kind == "local-pending":
             return
         log.info("preview failed for %s (%s): %s", mid, item.preview_kind, msg)
-        if item.local:
+        if item.local or item.path:
             if item.preview_kind in ("file", "audio"):
                 self._prepare_local_file_preview(mid)
             return
@@ -393,6 +468,8 @@ class MediaManager(QObject):
         self.order = [i for i in self.order if i != mid]
         if mid in self._queue:
             self._queue.remove(mid)
+        if mid in self._cancel:
+            self._cancel[mid].set()                 # stop a running download
         w = self._waves.pop(mid, None)
         if w:
             w.cancel()
@@ -402,6 +479,8 @@ class MediaManager(QObject):
         self.itemRemoved.emit(mid)
 
     def shutdown(self) -> None:
+        for ev in self._cancel.values():
+            ev.set()
         for w in self._waves.values():
             w.cancel()
         for p in self._procs.values():
@@ -412,6 +491,9 @@ class MediaManager(QObject):
                 f.unlink(missing_ok=True)
             except OSError:
                 pass
+        import shutil
+        for d in self._dirs:                        # downloaded X / TikTok / Instagram videos
+            shutil.rmtree(d, ignore_errors=True)
 
     # ------------------------------------------------------------ network bits
     def _fetch_image(self, mid: int, url: str) -> None:
@@ -458,7 +540,7 @@ class LinkBox(QPlainTextEdit):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setPlaceholderText("Paste links or file paths — one or many — then Enter")
+        self.setPlaceholderText("Paste YouTube, X, TikTok or Instagram links, or file paths — then Enter")
         self.setFixedHeight(46)
         self.setTabChangesFocus(True)
 
@@ -514,8 +596,8 @@ class PoolDelegate(QStyledItemDelegate):
             p.fillRect(th, QColor(0, 0, 0, 160))
             p.setPen(QColor("#e0e0e0" if item.status != "error" else "#ffffff"))
             txt = {"loading": "Loading…", "error": "Error"}.get(item.status, item.note)
-            if item.status == "ready" and item.note:
-                txt = item.note
+            if item.note and item.status != "error":
+                txt = item.note                     # e.g. "Downloading 40%", "YouTube wait 12s"
             p.drawText(th, Qt.AlignCenter, txt)
         if item.duration:
             d = media.fmt_time(item.duration * 1000, 0)
