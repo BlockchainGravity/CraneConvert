@@ -52,6 +52,7 @@ KEYS: dict[str, list[str]] = {
     "zoom_fit": ["Shift+Z"],                      # viewZoomSubZoomToFit
     "loop": ["Ctrl+/"],                           # controlLoop
     "play_in_out": ["Alt+/"],                     # controlPlayAroundToPlayInToOut
+    "import": ["Ctrl+I"],                         # fileImportMedia
     "focus_pool": ["Ctrl+2"],                     # viewActiveWindowSelectionMediaPoolClips
     "focus_source": ["Ctrl+3"],                   # viewActiveWindowSelectionSourceViewer
     "focus_timeline": ["Ctrl+4"],                 # viewActiveWindowSelectionTimeline
@@ -72,5 +73,6 @@ HELP = [
     ("Ctrl+C / X / V", "Copy / cut / paste (Ctrl+V with links on the clipboard adds them)"),
     ("Ctrl+Shift+X", "Ripple cut"), ("F9 / F10 / F12 / Shift+F12", "Insert / overwrite / place on top / append"),
     ("Ctrl+= / Ctrl+- / Shift+Z", "Zoom timeline in / out / fit"), ("Ctrl+/", "Loop"), ("Alt+/", "Play In to Out"),
+    ("Ctrl+I", "Import video / audio files (or drag them in from Explorer)"),
     ("Ctrl+2 / 3 / 4 / 5", "Media Pool / Source / Timeline / Timeline viewer"),
 ]

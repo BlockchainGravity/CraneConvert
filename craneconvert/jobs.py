@@ -107,17 +107,21 @@ class SourceSpec:
 
     def build(self, caps: dict) -> Plan:
         info = self.info
+        local = media.is_local(info)
         ss = self.start_s if self.trimmed else 0.0
         dur = self.end_s - self.start_s
         t = dur if self.trimmed else None
-        meta = _meta(self.title, self.artist, self.page, info)
+        meta = _meta(self.title, self.artist, "" if local else self.page, info)
         if self.kind == "mp3":
             a = media.pick_audio(info)
-            if not a:
-                raise RuntimeError("No audio stream found for this link.")
+            if not a or a.get("acodec") == "none":
+                raise RuntimeError("No audio stream found in this source.")
             inputs = [{"fmt": a, "page": self.page, "ss": ss, "t": t, "fallback": "bestaudio/best"}]
-            out = ["-map", "0:a:0", "-c:a", "libmp3lame", "-b:a", f"{self.mp3_kbps}k", "-ac", "2"]
             af = _fade_filters(self.fades, "a")
+            if a.get("acodec") == "mp3" and not self.trimmed and not af:
+                out = ["-map", "0:a:0", "-c:a", "copy"]          # already MP3: no generation loss
+            else:
+                out = ["-map", "0:a:0", "-c:a", "libmp3lame", "-b:a", f"{self.mp3_kbps}k", "-ac", "2"]
             if af:
                 out += ["-af", ",".join(af)]
             if self.cover and self.cover.exists():
@@ -127,12 +131,18 @@ class SourceSpec:
             return Plan(inputs, out, dur, "Converting")
 
         v, single = media.pick_video(info, self.max_height, self.codec_mode)
-        if not v:
-            raise RuntimeError("No video stream found for this link.")
+        if not v or v.get("vcodec") == "none":
+            raise RuntimeError("No video stream found in this source.")
         original = self.codec_mode == "original"
         a = v if single else media.pick_audio(info, prefer_aac=original or not self.trimmed)
+        if a is not None and a.get("acodec") == "none":
+            a = None                                            # silent video
         vf, af = _fade_filters(self.fades, "v"), _fade_filters(self.fades, "a")
+        if local and self.max_height and (v.get("height") or 0) > self.max_height:
+            vf = [f"scale=-2:{self.max_height}"] + vf           # a local file has only one resolution
         v_copy = not vf and (original or (not self.trimmed and str(v.get("vcodec") or "").startswith("avc1")))
+        if not v_copy and not any(f.startswith("scale=") for f in vf):
+            vf = ["scale=trunc(iw/2)*2:trunc(ih/2)*2"] + vf    # H.264 4:2:0 needs even dimensions
         a_copy = not af and (original or (not self.trimmed and a is not None
                                           and str(a.get("acodec") or "").startswith("mp4a")))
         hcap = self.max_height or 4320
@@ -225,10 +235,9 @@ class TimelineSpec:
                 continue
             info = self.pages[s.page]
             first_info = first_info or info
-            if mp4:
-                v, single = media.pick_video(info, self.max_height, "original")
-                if not v:
-                    raise RuntimeError(f"No video stream for {info.get('title', s.page)}")
+            v, single = media.pick_video(info, self.max_height, "original")
+            has_v = v is not None and v.get("vcodec") != "none"
+            if mp4 and has_v:
                 inputs.append({"fmt": v, "page": s.page, "ss": s.src, "t": s.dur,
                                "fallback": f"bestvideo[height<={self.max_height}]/best"})
                 vi = len(inputs) - 1
@@ -237,17 +246,17 @@ class TimelineSpec:
                             f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps={fps},format=yuv420p,"
                             f"tpad=stop_mode=clone:stop_duration=2,trim=duration={d},setpts=PTS-STARTPTS"
                             f"{vfade}[v{i}]")
-                if single:
-                    ai = vi
-                else:
-                    a = media.pick_audio(info)
-                    inputs.append({"fmt": a, "page": s.page, "ss": s.src, "t": s.dur, "fallback": "bestaudio"})
-                    ai = len(inputs) - 1
+            elif mp4:   # audio-only source (WAV, a Discord voice message, ...) in a video render: black picture
+                inputs.append({"lavfi": f"color=c=black:s={W}x{H}:r={fps}", "t": s.dur})
+                filt.append(f"[{len(inputs) - 1}:v]format=yuv420p,setsar=1[v{i}]")
+            if mp4 and has_v and single and v.get("acodec") != "none":
+                ai = vi                                       # one stream carries both
             else:
                 a = media.pick_audio(info)
-                if not a:
-                    raise RuntimeError(f"No audio stream for {info.get('title', s.page)}")
-                inputs.append({"fmt": a, "page": s.page, "ss": s.src, "t": s.dur, "fallback": "bestaudio/best"})
+                if a is not None and a.get("acodec") != "none":
+                    inputs.append({"fmt": a, "page": s.page, "ss": s.src, "t": s.dur, "fallback": "bestaudio/best"})
+                else:   # silent source: silence keeps every part the same shape for the concat
+                    inputs.append({"lavfi": "anullsrc=r=48000:cl=stereo", "t": s.dur})
                 ai = len(inputs) - 1
             afade = "".join("," + f for f in _fade_filters(s.fades, "a"))
             filt.append(f"[{ai}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
@@ -360,7 +369,8 @@ class Job(QObject):
             return
         self.state = "running"
         self._t0 = time.monotonic()
-        stale = [p for p, i in self.spec.infos().items() if time.time() - i.get("_fetched", 0) > 3 * 3600]
+        stale = [p for p, i in self.spec.infos().items()
+                 if not media.is_local(i) and time.time() - i.get("_fetched", 0) > 3 * 3600]
         if stale:
             self._set("Refreshing links…", -1)
             self._refresh(stale)
@@ -435,19 +445,27 @@ class Job(QObject):
         self._set(f"{self.plan.action}…", 0.0)
 
     def _start_fallback(self) -> None:
+        infos = self.spec.infos()
+        groups: dict[str, list] = {}
+        self._local = {}
+        for inp in self.plan.inputs:
+            if "fmt" not in inp:
+                continue
+            if media.is_local(infos.get(inp["page"])):          # local files are already "downloaded"
+                self._local[(inp["page"], inp["fmt"]["format_id"])] = inp["fmt"]["url"]
+                continue
+            key = (inp["fmt"]["format_id"], inp["fallback"])
+            if key not in groups.setdefault(inp["page"], []):
+                groups[inp["page"]].append(key)
+        if not groups:                                          # nothing to re-download: a real ffmpeg error
+            self._finish("failed", self._error_text(1))
+            return
         log.warning("direct route failed (%s); falling back to yt-dlp download", self._err.strip()[-600:])
         self._phase = "download"
         self._work = config.WORK_DIR / f"job{self.id}-{int(time.time())}"
         self._work.mkdir(parents=True, exist_ok=True)
-        groups: dict[str, list] = {}
-        for inp in self.plan.inputs:
-            if "fmt" in inp:
-                key = (inp["fmt"]["format_id"], inp["fallback"])
-                if key not in groups.setdefault(inp["page"], []):
-                    groups[inp["page"]].append(key)
         self._dl_queue = list(groups.items())
         self._dl_total = len(self._dl_queue)
-        self._local = {}
         self._next_download()
 
     def _next_download(self) -> None:

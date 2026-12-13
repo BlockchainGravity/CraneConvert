@@ -5,8 +5,10 @@ import json
 import logging
 import os
 import re
+import subprocess
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from urllib.parse import quote
 
 from PySide6.QtCore import QMimeData, QProcess, QRectF, QSize, Qt, QTimer, QUrl, Signal, QObject
@@ -44,6 +46,8 @@ class MediaItem:
     mark_in: int | None = None
     mark_out: int | None = None
     retried: bool = False
+    local: bool = False             # a file on disk rather than a link
+    real_thumb: bool = False        # thumb is a frame/cover, not the audio placeholder
     extra: dict = field(default_factory=dict)
 
     def frames(self, fps: int) -> int:
@@ -122,6 +126,27 @@ class MediaManager(QObject):
         self._pump()
         return ids, dups
 
+    def add_files(self, paths: list[str]) -> tuple[list[int], int]:
+        """Local video/audio files. Returns (new ids, number of duplicates skipped)."""
+        ids, dups = [], 0
+        for raw in paths:
+            p = Path(raw)
+            if not p.is_file():
+                continue
+            path = str(p.resolve())
+            if any(i.local and i.url.lower() == path.lower() for i in self.items.values()):
+                dups += 1
+                continue
+            mid = self._next
+            self._next += 1
+            self.items[mid] = MediaItem(mid, path, title=p.stem, local=True)
+            self.order.append(mid)
+            ids.append(mid)
+            self.itemAdded.emit(mid)
+            self._queue.append(mid)
+        self._pump()
+        return ids, dups
+
     def _pump(self) -> None:
         while self._queue and self._loading < self.MAX_LOADING:
             mid = self._queue.pop(0)
@@ -129,9 +154,9 @@ class MediaManager(QObject):
             if item is None:
                 continue
             self._loading += 1
-            url = item.url
-            run_in_thread(lambda u=url: media.extract_info(u),
-                          lambda info, err, mid=mid: self._on_info(mid, info, err))
+            url, ffmpeg = item.url, self.ffmpeg
+            fn = (lambda u=url: media.probe_file(ffmpeg, u)) if item.local else (lambda u=url: media.extract_info(u))
+            run_in_thread(fn, lambda info, err, mid=mid: self._on_info(mid, info, err))
 
     def _on_info(self, mid: int, info, err) -> None:
         self._loading -= 1
@@ -149,6 +174,9 @@ class MediaManager(QObject):
         item.info = info
         item.title = info.get("title") or item.title
         item.duration = float(info.get("duration") or 0)
+        if item.local:
+            self._on_local_info(item)
+            return
         prev = media.pick_preview(info)
         best_v, _ = media.pick_video(info, None, "original")
         item.fps = float((best_v or prev or {}).get("fps") or 30) or 30.0
@@ -194,6 +222,71 @@ class MediaManager(QObject):
         self.itemChanged.emit(mid)
         QTimer.singleShot(500, lambda: self._countdown(mid, until, url, kind))
 
+    def _on_local_info(self, item: MediaItem) -> None:
+        mid, info = item.id, item.info
+        f = info["formats"][0]
+        item.fps = float(f.get("fps") or 30) or 30.0
+        has_video = f.get("vcodec") != "none"
+        item.preview_kind = "file" if has_video else "audio"
+        item.preview_url = QUrl.fromLocalFile(item.url)
+        if f.get("acodec") != "none":
+            loader = WaveformLoader(self.ffmpeg, self)
+            loader.ready.connect(self._on_wave)
+            self._waves[mid] = loader
+            loader.start(mid, ["-i", item.url], item.duration)
+        if has_video or info.get("_cover"):
+            # a frame 10% in for videos; the attached picture for audio with cover art (seeking would skip it)
+            seek = ["-ss", f"{min(max(item.duration * 0.1, 0.0), 10.0):.2f}"] if has_video else []
+            cmd = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", *seek, "-i", item.url,
+                   "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=480:-2", "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
+            run_in_thread(lambda: subprocess.run(cmd, capture_output=True, timeout=30,
+                                                 creationflags=config.NO_WINDOW).stdout,
+                          lambda data, err, mid=mid: self._on_local_thumb(mid, data))
+        else:
+            self._set_thumb(item, self._audio_tile(), real=False)
+        self._mark_ready(mid)
+        self.itemChanged.emit(mid)
+
+    def _on_local_thumb(self, mid: int, data) -> None:
+        item = self.items.get(mid)
+        if item is None:
+            return
+        img = QImage.fromData(data) if data else QImage()
+        if img.isNull():
+            self._set_thumb(item, self._audio_tile(), real=False)
+        else:
+            self._set_thumb(item, img, real=True)
+        self.itemChanged.emit(mid)
+
+    def _set_thumb(self, item: MediaItem, img: QImage, real: bool) -> None:
+        item.thumb, item.thumb_area, item.real_thumb = img, img.width() * img.height(), real
+        item.thumb_gray = img.convertToFormat(QImage.Format_Grayscale8)
+
+    @staticmethod
+    def _audio_tile() -> QImage:
+        img = QImage(320, 180, QImage.Format_RGB32)
+        img.fill(QColor("#262626"))
+        p = QPainter(img)
+        theme.icon("music", "#9a9a9a", 64).paint(p, 128, 58, 64, 64)
+        p.end()
+        return img
+
+    def _prepare_local_file_preview(self, mid: int) -> None:
+        """Qt couldn't play this file directly: make a small H.264/AAC proxy for previewing."""
+        item = self.items.get(mid)
+        has_video = item.info["formats"][0].get("vcodec") != "none"
+        out = config.CACHE_DIR / f"preview-{os.getpid()}-{mid}.{'mkv' if has_video else 'm4a'}"
+        self._files.append(out)
+        args = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-progress", "pipe:1", "-nostats", "-i", item.url]
+        if has_video:
+            args += ["-map", "0:v:0", "-map", "0:a:0?", "-vf", "scale=-2:'min(480,ih)'", "-c:v", "libx264",
+                     "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p"]
+        else:
+            args += ["-map", "0:a:0", "-vn"]
+        args += ["-c:a", "aac", "-b:a", "128k", str(out)]
+        item.preview_kind = "local-pending"
+        self._run_preview_proc(mid, item, args, out, "file" if has_video else "audio")
+
     def _mark_ready(self, mid: int) -> None:
         item = self.items.get(mid)
         if item is not None and item.status == "loading":
@@ -219,6 +312,10 @@ class MediaManager(QObject):
         if item is None or item.info is None or item.preview_kind == "local-pending":
             return
         log.info("preview failed for %s (%s): %s", mid, item.preview_kind, msg)
+        if item.local:
+            if item.preview_kind in ("file", "audio"):
+                self._prepare_local_file_preview(mid)
+            return
         if item.preview_kind == "stream":
             prev = media.pick_preview(item.info)
             wait = media.wait_seconds(prev)
@@ -246,6 +343,10 @@ class MediaManager(QObject):
         if a:
             args += ff.format_input(a, chunk_ok=chunk)
         args += ["-map", "0:v:0", *(["-map", "1:a:0"] if a else []), "-c", "copy", "-f", "matroska", str(out)]
+        self._run_preview_proc(mid, item, args, out, "local", wait=media.wait_seconds(v, a))
+
+    def _run_preview_proc(self, mid: int, item: MediaItem, args: list[str], out, kind: str, wait: float = 0) -> None:
+        """Run an ffmpeg preview job with progress in the pool tile; swap the preview in when done."""
         proc = QProcess(self)
         proc.setProgram(self.ffmpeg)
         proc.setArguments(args)
@@ -267,7 +368,8 @@ class MediaManager(QObject):
                 return
             item.note = ""
             if code == 0 and out.exists():
-                self._set_preview(mid, QUrl.fromLocalFile(str(out)), "local")
+                self._set_preview(mid, QUrl.fromLocalFile(str(out)), kind)
+                item.preview_kind = kind + "-proxy" if kind in ("file", "audio") else kind
             else:
                 item.note = "No preview"
                 self._set_preview(mid, None, "none")
@@ -276,7 +378,6 @@ class MediaManager(QObject):
         proc.readyReadStandardOutput.connect(on_out)
         proc.finished.connect(on_done)
         self._procs[mid] = proc
-        wait = media.wait_seconds(v, a)
         item.note = "Preparing preview…"
         self.itemChanged.emit(mid)
         if wait > 0:
@@ -351,12 +452,13 @@ class MediaManager(QObject):
 
 # ====================================================================== widgets
 class LinkBox(QPlainTextEdit):
-    """Paste one or many links; Enter adds them (Shift+Enter = new line)."""
+    """Paste one or many links (or file paths); Enter adds them (Shift+Enter = new line)."""
     submitted = Signal()
+    filesDropped = Signal(list)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setPlaceholderText("Paste links here — one or many — then Enter")
+        self.setPlaceholderText("Paste links or file paths — one or many — then Enter")
         self.setFixedHeight(46)
         self.setTabChangesFocus(True)
 
@@ -366,7 +468,14 @@ class LinkBox(QPlainTextEdit):
             return
         super().keyPressEvent(e)
 
+    def canInsertFromMimeData(self, source) -> bool:
+        return source.hasUrls() or super().canInsertFromMimeData(source)
+
     def insertFromMimeData(self, source):
+        files = [u.toLocalFile() for u in source.urls() if u.isLocalFile()] if source.hasUrls() else []
+        if files:                                   # files dragged/pasted from Explorer: import them
+            self.filesDropped.emit(files)
+            return
         self.insertPlainText(source.text())
 
 
@@ -459,6 +568,8 @@ class PoolList(QListWidget):
 
 class MediaPoolPanel(QFrame):
     linksSubmitted = Signal(list)
+    filesSubmitted = Signal(list)
+    importRequested = Signal()
 
     def __init__(self, mm: MediaManager, parent=None):
         super().__init__(parent)
@@ -487,25 +598,40 @@ class MediaPoolPanel(QFrame):
         self.add_btn = QToolButton()
         self.add_btn.setIcon(theme.icon("add"))
         self.add_btn.setToolTip("Add the links (Enter)")
-        self.add_btn.setFixedSize(30, 46)
+        self.add_btn.setFixedSize(30, 22)
+        self.import_btn = QToolButton()
+        self.import_btn.setIcon(theme.icon("folder"))
+        self.import_btn.setToolTip("Import video / audio files (Ctrl+I) — or drag files in from Explorer")
+        self.import_btn.setFixedSize(30, 22)
+        btns = QVBoxLayout()
+        btns.setSpacing(2)
+        btns.addWidget(self.add_btn)
+        btns.addWidget(self.import_btn)
         box.addWidget(self.links, 1)
-        box.addWidget(self.add_btn)
+        box.addLayout(btns)
         v.addLayout(box)
         self.list = PoolList(mm)
         v.addWidget(self.list, 1)
         self.links.submitted.connect(self._submit)
+        self.links.filesDropped.connect(self.filesSubmitted)
         self.add_btn.clicked.connect(self._submit)
+        self.import_btn.clicked.connect(self.importRequested)
         mm.itemAdded.connect(self._on_added)
         mm.itemChanged.connect(lambda _mid: self.list.viewport().update())
         mm.itemRemoved.connect(self._on_removed)
 
     def _submit(self) -> None:
-        urls = media.find_urls(self.links.toPlainText())
-        if not urls and re.fullmatch(r"\s*[\w-]{11}\s*", self.links.toPlainText() or ""):
-            urls = [self.links.toPlainText().strip()]
-        if urls:
+        text = self.links.toPlainText()
+        urls = media.find_urls(text)
+        files = media.find_files(text)
+        if not urls and not files and re.fullmatch(r"\s*[\w-]{11}\s*", text or ""):
+            urls = [text.strip()]
+        if urls or files:
             self.links.clear()
+        if urls:
             self.linksSubmitted.emit(urls)
+        if files:
+            self.filesSubmitted.emit(files)
 
     def _on_added(self, mid: int) -> None:
         it = QListWidgetItem()

@@ -314,7 +314,7 @@ class TimelinePlayback(QObject):
             if self.active_player:
                 self.active_player.pause()
             self.active_player = p
-            if p is not None and p.image is not None:
+            if p is not None:              # audio-only players have no frames: don't keep the last clip's
                 self.image = p.image
                 self.imageChanged.emit()
         if p is None:

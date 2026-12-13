@@ -4,13 +4,14 @@ from __future__ import annotations
 import logging
 import os
 import re
+import subprocess
 import time
 from pathlib import Path
 
 from PySide6.QtCore import QProcess, QSettings, Qt, QTimer
 from PySide6.QtGui import QGuiApplication, QIcon, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox,
-                               QSplitter, QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QMainWindow, QMenu,
+                               QMessageBox, QSplitter, QToolButton, QVBoxLayout, QWidget)
 
 from . import __version__, config, ff, keymap, media, theme, updater
 from .jobs import ENC_LABEL, JobManager, Segment, SourceSpec, TimelineSpec
@@ -43,6 +44,7 @@ class MainWindow(QMainWindow):
         self.jobs = JobManager(ffmpeg, self)
         self.active = "timeline"
         self._append_queue: list[int] = []
+        self._convert_pending: list[tuple[int, str | None]] = []   # (media id, kind) waiting to load
         self._clipboard: list[tuple] = []
         self._clipboard_text: str | None = None
         self._last_clip: str | None = None
@@ -138,6 +140,8 @@ class MainWindow(QMainWindow):
     def _build_menu(self) -> QMenu:
         m = QMenu(self)
         m.addAction("Add links from clipboard\tCtrl+V", self._paste_links_from_clipboard)
+        m.addAction("Import media files…\tCtrl+I", self.import_dialog)
+        m.addAction("Convert files to MP4 / MP3…", self.convert_dialog)
         m.addSeparator()
         self.act_autoappend = m.addAction("Append new links to the timeline")
         self.act_autoappend.setCheckable(True)
@@ -155,6 +159,9 @@ class MainWindow(QMainWindow):
 
     def _wire(self) -> None:
         self.pool.linksSubmitted.connect(self.add_links)
+        self.pool.filesSubmitted.connect(self.import_files)
+        self.pool.importRequested.connect(self.import_dialog)
+        self.view.filesDropped.connect(self.import_files)
         self.pool.list.itemSelectionChanged.connect(self._on_pool_selection)
         self.pool.list.itemDoubleClicked.connect(lambda it: self._open_in_source(it.data(Qt.UserRole)))
         self.pool.list.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -232,6 +239,7 @@ class MainWindow(QMainWindow):
             "zoom_in": lambda: self.zoom("in"), "zoom_out": lambda: self.zoom("out"),
             "zoom_fit": lambda: self.zoom("fit"),
             "loop": self.tlviewer.loop_btn.toggle, "play_in_out": self.play_in_out,
+            "import": self.import_dialog,
             "focus_pool": lambda: self.pool.list.setFocus(),
             "focus_source": lambda: self.set_active("source"),
             "focus_timeline": lambda: (self.set_active("timeline"), self.view.setFocus()),
@@ -288,6 +296,91 @@ class MainWindow(QMainWindow):
         else:
             self.statusBar().showMessage("No links on the clipboard.", 4000)
 
+    # ================================================================ local files
+    @staticmethod
+    def _media_filter() -> str:
+        v = " ".join("*" + e for e in media.VIDEO_EXTS)
+        a = " ".join("*" + e for e in media.AUDIO_EXTS)
+        return f"Video and audio ({v} {a});;Video ({v});;Audio ({a});;All files (*.*)"
+
+    def _pick_files(self, title: str) -> list[str]:
+        start = str(self.settings.value("import_dir", "") or "")
+        files, _ = QFileDialog.getOpenFileNames(self, title, start, self._media_filter())
+        if files:
+            self.settings.setValue("import_dir", str(Path(files[0]).parent))
+        return files
+
+    def import_dialog(self) -> None:
+        files = self._pick_files("Import media")
+        if files:
+            self.import_files(files)
+
+    def import_files(self, paths: list[str]) -> None:
+        """Local video/audio files go to the Media Pool and (like links) onto the timeline."""
+        ids, dups = self.mm.add_files(paths)
+        self._append_queue += ids
+        msg = f"Importing {len(ids)} file{'s' if len(ids) != 1 else ''}…" if ids else ""
+        if dups:
+            msg += f"  ({dups} already in the Media Pool)"
+        if msg:
+            self.statusBar().showMessage(msg.strip(), 5000)
+
+    def convert_dialog(self) -> None:
+        """Pick files and convert each whole file: video → MP4, audio → MP3 (no timeline needed)."""
+        files = self._pick_files("Convert to MP4 / MP3")
+        if not files:
+            return
+        ids, _dups = self.mm.add_files(files)
+        wanted = {str(Path(f).resolve()).lower() for f in files}
+        existing = [i.id for i in self.mm.ordered() if i.local and i.url.lower() in wanted and i.id not in ids]
+        self._convert_pending += [(mid, None) for mid in ids + existing]
+        self.statusBar().showMessage(f"Converting {len(files)} file{'s' if len(files) != 1 else ''} → "
+                                     f"{self.render.folder}  (video → MP4, audio → MP3)", 8000)
+        self._process_convert_queue()
+
+    def convert_items(self, ids: list[int], kind: str | None) -> None:
+        self._convert_pending += [(mid, kind) for mid in ids]
+        self._process_convert_queue()
+
+    def _process_convert_queue(self) -> None:
+        still = []
+        for mid, kind in self._convert_pending:
+            item = self.mm.get(mid)
+            if item is None or item.status == "error":
+                if item is not None:
+                    self.statusBar().showMessage(f"Can't convert {Path(item.url).name}: {item.error}", 10000)
+                continue
+            if item.status != "ready":
+                still.append((mid, kind))
+                continue
+            self._queue_conversion(item, kind)
+        self._convert_pending = still
+
+    def _queue_conversion(self, item, kind: str | None) -> None:
+        info = item.info
+        has_v = media.has_video(info)
+        kind = kind or ("mp4" if has_v else "mp3")
+        if kind == "mp4" and not has_v:
+            kind = "mp3"                                  # audio-only source: MP3 is the only sensible output
+        folder = Path(self.render.folder)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as ex:
+            QMessageBox.warning(self, "CraneConvert", f"Can't save to that folder:\n{ex}")
+            return
+        taken = self.jobs.active_targets()
+        stem = media.sanitize_filename(item.title)
+        first = folder / f"{stem}.{kind}"
+        if item.local and (first.exists() or str(first) in taken):
+            stem = f"{stem} ({Path(item.url).suffix.lstrip('.').lower()})"   # e.g. song.wav + song.flac
+        out = media.unique_path(folder, stem, kind, taken)
+        height = None if item.local else int(self.settings.value("render/height", 1080))
+        self.jobs.add(SourceSpec(page=item.url, info=info, kind=kind, start_s=0.0, end_s=item.duration,
+                                 trimmed=False, out_path=out, title=item.title,
+                                 artist=info.get("uploader") or "", mp3_kbps=int(self.settings.value("render/kbps", 320)),
+                                 max_height=height, codec_mode="h264",
+                                 cover=self._cover_for(item.id) if kind == "mp3" else None))
+
     def _on_item_ready(self, mid: int) -> None:
         item = self.mm.get(mid)
         if item is None:
@@ -301,6 +394,7 @@ class MainWindow(QMainWindow):
                         self.tl.media_len[it.id] = it.frames(fps)
         self.tl.media_len[mid] = item.frames(self.tl.fps)
         self._process_append_queue()
+        self._process_convert_queue()
         if self.source.media_id == mid:
             self.source.load(mid)
         self._on_tl_changed()
@@ -308,8 +402,10 @@ class MainWindow(QMainWindow):
     def _on_item_failed(self, mid: int) -> None:
         item = self.mm.get(mid)
         if item is not None:
-            self.statusBar().showMessage(f"Couldn't load {item.url}: {item.error}", 10000)
+            name = Path(item.url).name if item.local else item.url
+            self.statusBar().showMessage(f"Couldn't load {name}: {item.error}", 10000)
         self._process_append_queue()
+        self._process_convert_queue()
 
     def _process_append_queue(self) -> None:
         appended = False
@@ -360,11 +456,26 @@ class MainWindow(QMainWindow):
             return
         mid = it.data(Qt.UserRole)
         item = self.mm.get(mid)
+        sel = self.pool.selected_ids()
+        targets = [i for i in (sel if mid in sel else [mid])
+                   if self.mm.get(i) is not None and self.mm.get(i).status == "ready"]
+        n = len(targets)
         m = QMenu(self)
         a = m.addAction("Append to timeline", lambda: self._append_media(mid))
         a.setEnabled(item is not None and item.status == "ready")
         m.addAction("Open in Source viewer", lambda: self._open_in_source(mid))
-        m.addAction("Copy link", lambda: QGuiApplication.clipboard().setText(item.url))
+        m.addSeparator()
+        vids = [i for i in targets if media.has_video(self.mm.get(i).info)]
+        c4 = m.addAction(f"Convert to MP4{f' ({len(vids)})' if len(vids) > 1 else ''}",
+                         lambda: self.convert_items(vids, "mp4"))
+        c4.setEnabled(bool(vids))
+        c3 = m.addAction(f"Convert to MP3{f' ({n})' if n > 1 else ''}", lambda: self.convert_items(targets, "mp3"))
+        c3.setEnabled(bool(targets))
+        m.addSeparator()
+        if item is not None and item.local:
+            m.addAction("Show file in Explorer", lambda: subprocess.Popen(["explorer", "/select,", item.url]))
+        else:
+            m.addAction("Copy link", lambda: QGuiApplication.clipboard().setText(item.url))
         m.addSeparator()
         m.addAction("Remove from Media Pool", lambda: self._remove_media(mid))
         m.exec(self.pool.list.mapToGlobal(pos))
@@ -631,7 +742,16 @@ class MainWindow(QMainWindow):
             self.view.selected.clear()
 
     def paste(self, insert: bool) -> None:
+        md = QGuiApplication.clipboard().mimeData()
+        files = [u.toLocalFile() for u in md.urls() if u.isLocalFile()] if md is not None and md.hasUrls() else []
+        if files:                                         # files copied in Explorer
+            self.import_files(files)
+            return
         text = QGuiApplication.clipboard().text()
+        files = media.find_files(text)
+        if files and text != self._clipboard_text:
+            self.import_files(files)
+            return
         urls = media.find_urls(text)
         if urls and text != self._clipboard_text:
             self.add_links(urls)
@@ -793,8 +913,8 @@ class MainWindow(QMainWindow):
 
     def _cover_for(self, mid: int) -> Path | None:
         item = self.mm.get(mid)
-        if item is None or item.thumb is None:
-            return None
+        if item is None or item.thumb is None or (item.local and not item.real_thumb):
+            return None                                   # no cover for local audio without artwork
         p = config.WORK_DIR / f"cover-{os.getpid()}-{int(time.time() * 1000)}-{mid}.jpg"
         return p if item.thumb.save(str(p), "JPG", 92) else None
 
@@ -811,6 +931,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "CraneConvert", f"Can't render to that folder:\n{ex}")
             return
         kind = v["kind"]
+        kbps = int(v["quality"] or 320) if kind == "mp3" else int(self.settings.value("render/kbps", 320))
         base = media.sanitize_filename(v["name"] or "Timeline 1")
         taken = set(self.jobs.active_targets())
         made = 0
@@ -829,6 +950,8 @@ class MainWindow(QMainWindow):
             if not pages:
                 self.statusBar().showMessage("Nothing to render in that range.", 4000)
                 return
+            if kind == "mp4" and not any(media.has_video(i) for i in pages.values()):
+                kind = "mp3"                              # nothing but audio on the timeline
             out = media.unique_path(folder, base, kind, taken)
             cover = self._cover_for(first_mid) if kind == "mp3" else None
             if len(segments) == 1:                       # one plain range: fastest path, may stream-copy
@@ -837,12 +960,12 @@ class MainWindow(QMainWindow):
                 whole = s.src <= 0.001 and abs(s.dur - item.duration) < 1.5 / fps
                 spec = SourceSpec(page=item.url, info=item.info, kind=kind, start_s=s.src, end_s=s.src + s.dur,
                                   trimmed=not whole, out_path=out, title=v["name"] or item.title,
-                                  artist=item.info.get("uploader") or "", mp3_kbps=int(v["quality"] or 320),
+                                  artist=item.info.get("uploader") or "", mp3_kbps=kbps,
                                   max_height=v["quality"] if kind == "mp4" else None, codec_mode="h264", cover=cover,
                                   fades=s.fades)
             else:
                 spec = TimelineSpec(segments=segments, pages=pages, kind=kind, fps=fps, out_path=out,
-                                    title=v["name"] or "Timeline 1", mp3_kbps=int(v["quality"] or 320),
+                                    title=v["name"] or "Timeline 1", mp3_kbps=kbps,
                                     max_height=int(v["quality"] or 1080) if kind == "mp4" else 1080, cover=cover)
             self.jobs.add(spec)
             made = 1
@@ -857,15 +980,16 @@ class MainWindow(QMainWindow):
                 src0 = c.src_in + (s0 - c.start)
                 src1 = src0 + (s1 - s0)
                 whole = src0 == 0 and src1 >= item.frames(fps) - 1
-                out = media.unique_path(folder, f"{base} {i:02d}" if len(clips) > 1 else base, kind, taken)
+                ck = "mp3" if kind == "mp4" and not media.has_video(item.info) else kind   # audio files → MP3
+                out = media.unique_path(folder, f"{base} {i:02d}" if len(clips) > 1 else base, ck, taken)
                 taken.add(str(out))
-                spec = SourceSpec(page=item.url, info=item.info, kind=kind, start_s=src0 / fps,
+                spec = SourceSpec(page=item.url, info=item.info, kind=ck, start_s=src0 / fps,
                                   end_s=(item.duration if whole else src1 / fps), trimmed=not whole, out_path=out,
                                   title=item.title, artist=item.info.get("uploader") or "",
-                                  mp3_kbps=int(v["quality"] or 320),
-                                  max_height=v["quality"] if kind == "mp4" else None,
+                                  mp3_kbps=kbps,
+                                  max_height=v["quality"] if ck == "mp4" else None,
                                   codec_mode=v["codec"] or "h264",
-                                  cover=self._cover_for(c.media_id) if kind == "mp3" else None,
+                                  cover=self._cover_for(c.media_id) if ck == "mp3" else None,
                                   fades=span_fades(c, s0, s1, fps))
                 self.jobs.add(spec)
                 made += 1
@@ -913,14 +1037,23 @@ class MainWindow(QMainWindow):
         if urls:
             self.add_links(urls)
 
-    def bring_to_front(self, url: str = "") -> None:
+    def bring_to_front(self, msg: str = "") -> None:
+        """Called for a second launch: msg holds links and/or file paths (one per line)."""
         if self.isMinimized():
             self.showNormal()
         self.show()
         self.raise_()
         self.activateWindow()
-        if url:
-            self.add_links(media.find_urls(url) or [url])
+        if msg:
+            self.open_args(msg.splitlines())
+
+    def open_args(self, args: list[str]) -> None:
+        files = [a for a in args if a and Path(a).is_file()]
+        urls = [u for a in args if a not in files for u in media.find_urls(a)]
+        if files:
+            self.import_files(files)
+        if urls:
+            self.add_links(urls)
 
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls() or e.mimeData().hasText():
@@ -928,6 +1061,10 @@ class MainWindow(QMainWindow):
 
     def dropEvent(self, e):
         md = e.mimeData()
+        files = [u.toLocalFile() for u in md.urls() if u.isLocalFile()] if md.hasUrls() else []
+        if files:
+            self.import_files(files)
+            return
         text = md.text() if md.hasText() else "\n".join(u.toString() for u in md.urls())
         urls = media.find_urls(text)
         if urls:

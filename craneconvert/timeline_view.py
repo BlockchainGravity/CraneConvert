@@ -27,6 +27,7 @@ class TimelineView(QWidget):
     mediaDropped = Signal(list, int, int)            # media ids, track, frame
     sourceDropped = Signal(int, int, int, int, int)  # media id, src_in, src_out, track, frame
     linksDropped = Signal(list)
+    filesDropped = Signal(list)
     clipDoubleClicked = Signal(int)
     contextMenuRequested = Signal(object, int)       # global pos, clip id (0 = empty area)
     edited = Signal(str)
@@ -743,10 +744,14 @@ class TimelineView(QWidget):
             else:
                 self.sourceDropped.emit(what[1], what[2], what[3], track, frame)
         else:
-            text = md.text() if md.hasText() else "\n".join(u.toString() for u in md.urls())
-            urls = media.find_urls(text)
-            if urls:
-                self.linksDropped.emit(urls)
+            files = [u.toLocalFile() for u in md.urls() if u.isLocalFile()] if md.hasUrls() else []
+            if files:
+                self.filesDropped.emit(files)
+            else:
+                text = md.text() if md.hasText() else "\n".join(u.toString() for u in md.urls())
+                urls = media.find_urls(text)
+                if urls:
+                    self.linksDropped.emit(urls)
         e.acceptProposedAction()
         self.update()
 

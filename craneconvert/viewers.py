@@ -210,7 +210,7 @@ class SourceViewer(ViewerPanel):
         elif item.preview_url is None:
             self.canvas.set_message(item.note or "Loading…", item.thumb)
         else:
-            self.canvas.set_message("", item.thumb if item.preview_kind == "audio" else None)
+            self.canvas.set_message("", item.thumb if item.preview_kind.startswith("audio") else None)
 
     def _on_preview_changed(self, mid: int) -> None:
         if mid == self.media_id:
@@ -342,7 +342,10 @@ class TimelineViewer(ViewerPanel):
         return ""
 
     def _on_image(self) -> None:
-        self.canvas.set_message(self._status_text())
+        c = self.pb.active_clip
+        item = self.pb.mm.get(c.media_id) if c is not None else None
+        poster = item.thumb if item is not None and item.preview_kind.startswith("audio") else None
+        self.canvas.set_message(self._status_text(), poster)
         self.canvas.dim = max(0.0, 1.0 - self.pb.video_gain)
         self.canvas.set_image(self.pb.image)
 

@@ -335,9 +335,11 @@ class RenderPanel(QFrame):
             self.hint.setText("Single clip joins every timeline part into one file, frame-accurate, "
                               "encoded to H.264 on the GPU.")
         elif mp4 and self.codec.currentData() == "original":
-            self.hint.setText("Stream copy, no quality loss. Cuts snap to the nearest keyframe.")
+            self.hint.setText("Stream copy, no quality loss. Cuts snap to the nearest keyframe. "
+                              "Audio-only files come out as MP3.")
         elif mp4:
-            self.hint.setText("Frame-accurate cuts, H.264 on the GPU. Untrimmed H.264 sources are copied.")
+            self.hint.setText("Frame-accurate cuts, H.264 on the GPU. Untrimmed H.264 sources are copied. "
+                              "Audio-only files come out as MP3.")
         else:
             self.hint.setText("Sample-accurate MP3 with title, artist and cover art.")
         self.s.setValue("render/mode", self.mode)

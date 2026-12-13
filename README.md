@@ -1,8 +1,9 @@
 # CraneConvert
 
-A fast Windows clipper for YouTube (and other yt-dlp-supported) links, laid out
-like DaVinci Resolve's Edit page: paste links, cut them on a timeline, render
-MP4 or MP3.
+A fast Windows clipper and converter, laid out like DaVinci Resolve's Edit page.
+Paste YouTube (or other yt-dlp-supported) links or drop in local video and
+audio files, cut them on a timeline, and render MP4 or MP3. It can also simply
+convert a file: any video to MP4, any audio to MP3.
 
 ![CraneConvert](docs/screenshot.png)
 
@@ -13,6 +14,15 @@ MP4 or MP3.
 - **Several links at once**: paste a block of links. They load in parallel and
   stack onto the timeline in order. Drag clips onto V2/A2 and above; the top
   track wins.
+- **Local files too**: drag files in from Explorer, press **Ctrl+I**, paste
+  them, or use *Open with → CraneConvert*. They work like links: preview,
+  timeline, trims, fades and renders.
+- **Converter**: right-click files in the Media Pool and choose **Convert to
+  MP4 / MP3**, or use ⋯ → *Convert files to MP4 / MP3…*. Videos (MKV, MOV, AVI,
+  WebM, WMV, FLV, MTS, GIF…) become H.264 MP4 at their original resolution, and
+  audio becomes MP3. Audio includes WAV, FLAC, OGG/Opus (such as Discord voice
+  messages), M4A, WMA, AIFF and AC3. H.264/AAC sources are remuxed without
+  re-encoding, and MP3 sources are copied.
 - **Selection, Blade and Snapping tools** with Resolve-style keys, plus
   ripple delete, undo/redo, nudging, insert/overwrite/append and match frame.
 - **Fade handles**: drag the top corners of a clip to fade video or audio, as in
@@ -46,8 +56,10 @@ yt-dlp needs for YouTube.
 ## Using it
 
 1. Paste one or more links into the Media Pool box and press Enter. You can
-   also press Ctrl+V anywhere, or just copy YouTube links. They append to the
-   timeline.
+   also press Ctrl+V anywhere, or just copy YouTube links. For local files,
+   drag them in or press Ctrl+I. Everything appends to the timeline.
+   - To only convert files, right-click them in the Media Pool and choose
+     **Convert to MP4 / MP3**.
 2. Cut with the **Blade** (B) or **Ctrl+B** at the playhead. Delete pieces with
    **Backspace** (leaves a gap) or **Del** (ripple).
 3. Drag clip edges to trim, and drag a clip's **top corners** to fade.

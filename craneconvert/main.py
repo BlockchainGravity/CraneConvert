@@ -74,7 +74,10 @@ def _selftest(app, win, out_dir: str, url: str) -> None:
            "yt_dlp": None, "preview_frame": False, "render": None, "ok": False}
     st = {"stage": "load"}
     win.render.folder = out_dir
-    win.add_links([url])
+    if Path(url).is_file():
+        win.import_files([url])          # a local file (video or audio) instead of a link
+    else:
+        win.add_links([url])
 
     def finish(err=None):
         res["seconds"] = round(time.monotonic() - t0, 1)
@@ -93,7 +96,11 @@ def _selftest(app, win, out_dir: str, url: str) -> None:
             st["stage"] = "preview"
         if st["stage"] == "preview":
             win.pb.seek(win.tl.fps * 2)
-            if win.pb.image is not None:
+            item = win.mm.get(win.tl.clips[0].media_id)
+            player = win.pb.active_player
+            audio_ready = (item is not None and item.preview_kind.startswith("audio")
+                           and player is not None and player.ready)
+            if win.pb.image is not None or audio_ready:
                 res["preview_frame"] = True
                 st["stage"] = "render"
                 r = win.render
@@ -119,6 +126,9 @@ def _selftest(app, win, out_dir: str, url: str) -> None:
         QTimer.singleShot(250, poll)
 
     QTimer.singleShot(250, poll)
+
+
+_MUTEX = None
 
 
 def main() -> int:
@@ -147,16 +157,30 @@ def main() -> int:
     if config.ICON_PATH.exists():
         app.setWindowIcon(QIcon(str(config.ICON_PATH)))
 
-    url_arg = next((a for a in sys.argv[1:] if media.is_url(a)), "")
+    from pathlib import Path
+
+    # links and files from the command line ("Open with CraneConvert", files dropped on the exe)
+    open_args = [a for a in sys.argv[1:] if media.is_url(a) or Path(a).is_file()]
     server_name = f"CraneConvert-{os.environ.get('USERNAME', 'user')}" + ("-selftest" if selftest else "")
-    sock = QLocalSocket()
-    sock.connectToServer(server_name)
-    if sock.waitForConnected(300):     # already running: hand over and quit
-        sock.write((url_arg or "show").encode("utf-8"))
-        sock.flush()
-        sock.waitForBytesWritten(1000)
-        sock.disconnectFromServer()
-        return 0
+    # Explorer starts one process per file for "Open with" on a multi-selection: a named mutex
+    # decides who owns the window; everyone else hands its files to that instance.
+    global _MUTEX
+    import ctypes
+    _MUTEX = ctypes.windll.kernel32.CreateMutexW(None, False, f"Local\\{server_name}")
+    other = ctypes.windll.kernel32.GetLastError() == 183          # ERROR_ALREADY_EXISTS
+    deadline = time.monotonic() + (10.0 if other else 0.3)
+    while True:
+        sock = QLocalSocket()
+        sock.connectToServer(server_name)
+        if sock.waitForConnected(300):     # already running: hand over and quit
+            sock.write(("\n".join(open_args) or "show").encode("utf-8"))
+            sock.flush()
+            sock.waitForBytesWritten(1000)
+            sock.disconnectFromServer()
+            return 0
+        if time.monotonic() > deadline:
+            break                          # nobody answered: become the main instance
+        time.sleep(0.15)
 
     from . import app as app_mod, theme, workers
 
@@ -194,6 +218,6 @@ def main() -> int:
         win.act_autoupdate.setChecked(False)
         win.toolbar.mute_btn.setChecked(True)
         _selftest(app, win, *selftest)
-    elif url_arg:
-        QTimer.singleShot(0, lambda: win.add_links(media.find_urls(url_arg) or [url_arg]))
+    elif open_args:
+        QTimer.singleShot(0, lambda: win.open_args(open_args))
     return app.exec()

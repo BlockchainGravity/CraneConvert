@@ -13,7 +13,16 @@ log = logging.getLogger(__name__)
 YT_ID_RE = re.compile(
     r"(?:youtube\.com/(?:watch\?(?:[^#\s]*&)?v=|shorts/|live/|embed/|v/)|youtu\.be/)([\w-]{11})")
 URL_RE = re.compile(r"^https?://\S+$", re.I)
-OK_PROTOCOLS = {"https", "http", "m3u8", "m3u8_native"}
+OK_PROTOCOLS = {"https", "http", "m3u8", "m3u8_native", "file"}
+
+# Local files: anything ffmpeg can read works; these just populate the file dialog and Open-with.
+VIDEO_EXTS = [".mp4", ".mkv", ".mov", ".avi", ".webm", ".wmv", ".flv", ".m4v", ".mpg", ".mpeg", ".ts", ".mts",
+              ".m2ts", ".3gp", ".3g2", ".ogv", ".vob", ".mxf", ".f4v", ".asf", ".divx", ".rm", ".rmvb", ".gif"]
+AUDIO_EXTS = [".mp3", ".wav", ".flac", ".ogg", ".opus", ".oga", ".m4a", ".aac", ".wma", ".aiff", ".aif",
+              ".alac", ".amr", ".ac3", ".eac3", ".dts", ".mka", ".weba", ".caf", ".spx", ".mp2", ".ape", ".wv"]
+MEDIA_EXTS = VIDEO_EXTS + AUDIO_EXTS
+_TAGS = {"h264": "avc1", "hevc": "hvc1", "av1": "av01", "vp9": "vp09", "vp8": "vp8",   # yt-dlp-style codec names
+         "aac": "mp4a", "mp3": "mp3", "opus": "opus", "vorbis": "vorbis", "flac": "flac"}
 
 
 # ---------------------------------------------------------------- text helpers
@@ -168,6 +177,69 @@ def extract_info(url: str) -> dict:
         info["formats"] = [dict(info)]
     info["_fetched"] = time.time()
     return info
+
+
+def is_local(info: dict | None) -> bool:
+    return bool(info and info.get("_local"))
+
+
+def find_files(text: str | None) -> list[str]:
+    """Existing file paths in pasted text: one per line, quotes optional, file:/// URLs ok."""
+    from urllib.parse import unquote, urlparse
+
+    out = []
+    for raw in (text or "").replace("\r", "\n").split("\n"):
+        s = raw.strip().strip('"').strip("'")
+        if s.lower().startswith("file:///"):
+            s = unquote(urlparse(s).path).lstrip("/")
+        if s and len(s) < 1000 and not is_url(s):
+            p = Path(s)
+            if p.is_file() and str(p) not in out:
+                out.append(str(p))
+    return out
+
+
+def probe_file(ffmpeg: str, path: str) -> dict:
+    """Blocking. Read a local media file with ffmpeg and build a yt-dlp-like info dict
+    (one 'file' format) so the rest of the pipeline treats it like a link."""
+    import subprocess
+
+    r = subprocess.run([ffmpeg, "-hide_banner", "-nostdin", "-i", path], capture_output=True, text=True,
+                       errors="replace", timeout=60, creationflags=config.NO_WINDOW)
+    err = r.stderr
+    v = a = None
+    cover = False
+    for line in err.splitlines():
+        m = re.match(r"\s*Stream #\d+:\d+\S*: (Video|Audio): (\w+)", line)
+        if not m:
+            continue
+        kind, codec = m.group(1), m.group(2).lower()
+        if kind == "Video":
+            if "attached pic" in line:
+                cover = True
+                continue
+            if v is None:
+                size = re.search(r", (\d{2,5})x(\d{2,5})", line)
+                fps = re.search(r"([\d.]+) fps", line) or re.search(r"([\d.]+) tbr", line)
+                v = {"codec": codec, "w": int(size.group(1)) if size else None,
+                     "h": int(size.group(2)) if size else None, "fps": float(fps.group(1)) if fps else None}
+        elif a is None:
+            ch = 1 if " mono" in line else 6 if "5.1" in line else 8 if "7.1" in line else 2
+            a = {"codec": codec, "ch": ch}
+    if v is None and a is None:
+        raise RuntimeError("Not a video or audio file ffmpeg can read.")
+    m = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", err)
+    duration = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else 0.0
+    br = re.search(r"bitrate: (\d+) kb/s", err)
+    p = Path(path)
+    fmt = {"format_id": "file", "url": str(p), "protocol": "file", "ext": p.suffix.lstrip(".").lower(),
+           "vcodec": _TAGS.get(v["codec"], v["codec"]) if v else "none",
+           "acodec": _TAGS.get(a["codec"], a["codec"]) if a else "none",
+           "width": v["w"] if v else None, "height": v["h"] if v else None, "fps": v["fps"] if v else None,
+           "audio_channels": a["ch"] if a else None, "tbr": float(br.group(1)) if br else None,
+           "filesize": p.stat().st_size}
+    return {"id": str(p), "title": p.stem, "duration": duration, "formats": [fmt], "uploader": "",
+            "webpage_url": str(p), "_local": True, "_cover": cover, "_fetched": time.time()}
 
 
 def clean_error(err) -> str:
