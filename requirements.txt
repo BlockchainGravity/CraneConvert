@@ -1,0 +1,6 @@
+PySide6-Essentials==6.12.1
+PySide6-Addons==6.12.1
+yt-dlp[default]
+numpy
+pywin32          # dev_shortcuts.py only
+pyinstaller      # packaging only
